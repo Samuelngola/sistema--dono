@@ -1,6 +1,157 @@
 <!DOCTYPE html>
 <html lang="pt">
 <head>
+<script>
+/* Sincronização do Sistema do Dono com Supabase (tem de correr antes do código da página) */
+(function(){
+var URL_='https://mosjnkyqzypwtdinavbs.supabase.co';
+var KEY='sb_publishable_a12AdTc9TW1pe5J-bjrDjA_gFh3K420'; // chave pública: os dados são protegidos pelo login (RLS)
+var KEYS=['sd_main_v3','analise_sd'], SESS='sd_sync_sessao', META='sd_sync_meta';
+var LS=window.localStorage, rawSet=Storage.prototype.setItem;
+var had={}, touched=false, frozen=false, busy=false, again=false, timer=null, badge=null;
+KEYS.forEach(function(k){had[k]=LS.getItem(k)!==null;});
+
+function read(k){try{return JSON.parse(LS.getItem(k));}catch(e){return null;}}
+function write(k,v){rawSet.call(LS,k,JSON.stringify(v));}
+function canon(v){
+  if(Array.isArray(v)) return '['+v.map(canon).join(',')+']';
+  if(v&&typeof v==='object') return '{'+Object.keys(v).sort().filter(function(k){return v[k]!==undefined;}).map(function(k){return JSON.stringify(k)+':'+canon(v[k]);}).join(',')+'}';
+  return JSON.stringify(v);
+}
+function meta(){var m=read(META)||{};m.k=m.k||{};return m;}
+function entry(m,k){return m.k[k]=m.k[k]||{};}
+
+['pointerdown','keydown','input'].forEach(function(ev){addEventListener(ev,function(){touched=true;},true);});
+
+Storage.prototype.setItem=function(k,v){
+  if(this!==LS||KEYS.indexOf(k)<0) return rawSet.call(this,k,v);
+  if(frozen) return;               // a página vai recarregar com os dados da nuvem
+  var before=LS.getItem(k);
+  rawSet.call(this,k,v);
+  if(touched&&before!==String(v)){
+    var m=meta();entry(m,k).dirty=true;write(META,m);
+    status('A guardar…');schedule(1200);
+  }
+};
+function schedule(ms){clearTimeout(timer);timer=setTimeout(sync,ms);}
+
+function auth(grant,body){
+  return fetch(URL_+'/auth/v1/token?grant_type='+grant,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify(body)})
+  .then(function(r){return r.json().then(function(j){
+    if(!r.ok){var e=new Error(j.error_description||j.msg||'Falha no login');e.status=r.status;throw e;}
+    var s={access:j.access_token,refresh:j.refresh_token,exp:Date.now()+j.expires_in*1000,uid:j.user.id,email:j.user.email};
+    write(SESS,s);return s;
+  });});
+}
+function session(){
+  var s=read(SESS);
+  if(!s) return Promise.resolve(null);
+  if(s.exp-Date.now()>60000) return Promise.resolve(s);
+  return auth('refresh_token',{refresh_token:s.refresh}).catch(function(e){
+    if(e.status===400||e.status===401){LS.removeItem(SESS);return null;}
+    throw e;
+  });
+}
+function api(s,path,opt){
+  opt=opt||{};
+  opt.headers=Object.assign({apikey:KEY,Authorization:'Bearer '+s.access,'Content-Type':'application/json',Prefer:'return=representation'},opt.headers||{});
+  return fetch(URL_+'/rest/v1/'+path,opt).then(function(r){
+    return r.json().then(function(j){if(!r.ok){var e=new Error(j.message||r.status);e.status=r.status;throw e;}return j;});
+  });
+}
+
+async function sync(){
+  if(frozen) return;
+  if(busy){again=true;return;}
+  busy=true;
+  try{
+    var s=await session();
+    if(!s){status('Entrar para guardar na nuvem');return;}
+    var rows=await api(s,'app_data?select=key,value,updated_at'), remote={}, reload=false;
+    rows.forEach(function(r){remote[r.key]=r;});
+    var m=meta();
+    if(m.uid!==s.uid){m={uid:s.uid,k:{}};write(META,m);}
+    for(var i=0;i<KEYS.length;i++){
+      var k=KEYS[i], r=remote[k], local=read(k);
+      m=meta();var e=entry(m,k), action=null;
+      if(!r){ if(local&&(had[k]||e.dirty||touched)) action='create'; }
+      else if(!local) action='pull';
+      else if(canon(local)===canon(r.value)){e.ts=r.updated_at;e.dirty=false;write(META,m);}
+      else if(!e.ts) action=had[k]?ask(k):'pull';
+      else if(e.ts===r.updated_at) action='push';
+      else action=e.dirty?ask(k):'pull';
+
+      if(action==='pull'){
+        if(local) write('sd_copia_'+k,local);      // cópia de segurança antes de substituir
+        write(k,r.value);e.ts=r.updated_at;e.dirty=false;write(META,m);reload=true;
+      }else if(action==='create'||action==='push'){
+        var out;
+        if(action==='create') out=await api(s,'app_data',{method:'POST',body:JSON.stringify({key:k,value:local})});
+        else out=await api(s,'app_data?key=eq.'+k+'&updated_at=eq.'+encodeURIComponent(r.updated_at),{method:'PATCH',body:JSON.stringify({value:local})});
+        if(!out.length){again=true;continue;}      // a nuvem mudou entretanto: voltar a comparar
+        m=meta();e=entry(m,k);e.ts=out[0].updated_at;
+        e.dirty=canon(read(k))!==canon(local);write(META,m);
+        if(e.dirty) again=true;
+      }
+    }
+    if(reload){frozen=true;location.reload();return;}
+    status('☁ Guardado na nuvem');
+  }catch(err){
+    status(navigator.onLine?'⚠ Erro ao sincronizar':'⚠ Sem internet — guardado neste aparelho');
+    console.warn('sync',err);
+  }finally{
+    busy=false;
+    if(again){again=false;schedule(500);}
+  }
+}
+function ask(k){
+  var nome=k==='analise_sd'?'da Análise':'do Sistema';
+  return confirm('Os dados '+nome+' neste aparelho são diferentes dos da nuvem.\n\nOK = usar os dados da NUVEM\nCancelar = enviar os dados DESTE APARELHO para a nuvem')?'pull':'push';
+}
+
+function status(t){if(badge) badge.textContent=t;}
+function el(tag,css,text){var x=document.createElement(tag);x.style.cssText=css;if(text) x.textContent=text;return x;}
+function loginForm(){
+  if(document.getElementById('sd-login')) return;
+  var bg=el('div','position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;padding:20px;font-family:system-ui,sans-serif');
+  bg.id='sd-login';
+  var f=el('form','background:#16161c;border:1px solid #333;border-radius:12px;padding:22px;width:100%;max-width:320px;display:flex;flex-direction:column;gap:10px;color:#eee');
+  var css='padding:11px;border-radius:8px;border:1px solid #444;background:#0d0d10;color:#eee;font-size:16px';
+  var email=el('input',css), pass=el('input',css), msg=el('div','font-size:13px;color:#f87171;min-height:16px');
+  email.type='email';email.placeholder='Email';email.required=true;email.autocomplete='username';
+  pass.type='password';pass.placeholder='Palavra-passe';pass.required=true;pass.autocomplete='current-password';
+  var ok=el('button','padding:11px;border:0;border-radius:8px;background:#d97706;color:#fff;font-weight:700;font-size:15px;cursor:pointer','Entrar');
+  var no=el('button','background:none;border:0;color:#999;font-size:13px;cursor:pointer','Agora não');no.type='button';
+  no.onclick=function(){bg.remove();};
+  f.onsubmit=function(ev){
+    ev.preventDefault();msg.textContent='';ok.disabled=true;
+    auth('password',{email:email.value.trim(),password:pass.value})
+      .then(function(){bg.remove();sync();})
+      .catch(function(e){msg.textContent=e.message;ok.disabled=false;});
+  };
+  f.append(el('div','font-weight:700;font-size:17px','Guardar na nuvem'),email,pass,msg,ok,no);
+  bg.append(f);
+  // impedir que os atalhos de teclado da página reajam ao que se escreve aqui
+  bg.addEventListener('keydown',function(ev){ev.stopPropagation();});
+  document.body.append(bg);
+}
+
+addEventListener('DOMContentLoaded',function(){
+  badge=el('button','position:fixed;left:8px;bottom:70px;z-index:99999;background:#16161c;color:#bbb;border:1px solid #333;border-radius:20px;padding:6px 11px;font:12px system-ui,sans-serif;cursor:pointer');
+  badge.type='button';
+  badge.onclick=function(){
+    var s=read(SESS);
+    if(!s) return loginForm();
+    if(confirm('Sessão: '+s.email+'\n\nSair da conta neste aparelho?')){LS.removeItem(SESS);status('Entrar para guardar na nuvem');}
+    else sync();
+  };
+  document.body.append(badge);
+  if(read(SESS)) sync(); else {status('Entrar para guardar na nuvem');loginForm();}
+});
+addEventListener('online',function(){sync();});
+document.addEventListener('visibilitychange',function(){if(read(SESS)) sync();});
+})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>Análise · Sistema do Dono</title>
